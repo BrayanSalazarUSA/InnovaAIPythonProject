@@ -674,6 +674,13 @@ def probe_static_object_clip(
     roi_metric_samples: list[dict[str, Any]] = []
     supportive_hits: list[dict[str, Any]] = []
     frames_reviewed = 0
+    # Un frame por sonda, pase lo que pase.
+    #
+    # Antes solo se escribia una imagen cuando habia match, asi que una sonda
+    # con score 0 no dejaba NADA en disco y el investigador se quedaba sin
+    # saber que estaba viendo la camara en ese instante. Este preview es lo que
+    # alimenta la tira de microclips y la pantalla de "no encontrado".
+    preview_frame_path = ""
     try:
         for frame_index in frame_indices:
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_index)
@@ -681,6 +688,13 @@ def probe_static_object_clip(
             if not ok or frame is None:
                 continue
             frames_reviewed += 1
+            if not preview_frame_path:
+                preview_candidate = frame_dir / "preview.jpg"
+                try:
+                    cv2.imwrite(str(preview_candidate), frame)
+                    preview_frame_path = str(preview_candidate) if preview_candidate.exists() else ""
+                except Exception:
+                    preview_frame_path = ""
             roi_box = _roi_to_pixels(frame.shape[:2], roi)
             search_frame = frame
             origin_x = 0
@@ -1107,6 +1121,7 @@ def probe_static_object_clip(
         "roi_reference_path": baseline_saved_path,
         "roi_sample_path": roi_sample_path,
         "roi_annotated_frame_path": roi_annotated_frame_path,
+        "preview_frame_path": preview_frame_path,
         "changeScore": round(float(best_change_score), 4),
         "similarityScore": round(float(best_similarity_score), 4),
         "baselineSimilarityScore": round(float(baseline_similarity), 4) if baseline_similarity_score is not None else None,

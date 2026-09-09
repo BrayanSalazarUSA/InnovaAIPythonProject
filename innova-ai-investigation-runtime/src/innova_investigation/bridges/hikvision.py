@@ -307,7 +307,7 @@ def fetch_snapshot_bytes_via_rtsp(
 ) -> bytes:
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not Path(ffmpeg_bin).exists():
-        raise FileNotFoundError("No encontré ffmpeg para capturar miniaturas RTSP Hikvision.")
+        raise FileNotFoundError("Could not find ffmpeg to capture Hikvision RTSP thumbnails.")
 
     rtsp_url = build_rtsp_url(
         host=host,
@@ -351,7 +351,7 @@ def fetch_snapshot_bytes_via_rtsp(
             timeout=max(10, timeout_seconds + 5),
         )
         if result.returncode != 0 or not output_path.exists():
-            raise RuntimeError(result.stderr.strip() or "No se pudo capturar snapshot RTSP Hikvision.")
+            raise RuntimeError(result.stderr.strip() or "Could not capture Hikvision RTSP snapshot.")
         payload = output_path.read_bytes()
         _validate_snapshot_payload(payload, source=f"Hikvision RTSP {logical_channel} {stream_variant}")
         return payload
@@ -664,14 +664,14 @@ def _emit_progress(
 def _normalize_with_opencv(raw_path: Path, normalized_path: Path) -> tuple[bool, str]:
     capture = cv2.VideoCapture(str(raw_path))
     if not capture.isOpened():
-        return False, "OpenCV no pudo abrir el clip crudo."
+        return False, "OpenCV could not open the raw clip."
 
     fps = capture.get(cv2.CAP_PROP_FPS) or 20.0
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if width <= 0 or height <= 0:
         capture.release()
-        return False, "OpenCV no obtuvo tamaño válido del video."
+        return False, "OpenCV did not get a valid video size."
 
     writer = cv2.VideoWriter(
         str(normalized_path),
@@ -681,7 +681,7 @@ def _normalize_with_opencv(raw_path: Path, normalized_path: Path) -> tuple[bool,
     )
     if not writer.isOpened():
         capture.release()
-        return False, "OpenCV no pudo crear el MP4 estándar."
+        return False, "OpenCV could not create the standard MP4."
 
     written_frames = 0
     while True:
@@ -694,8 +694,8 @@ def _normalize_with_opencv(raw_path: Path, normalized_path: Path) -> tuple[bool,
     capture.release()
     writer.release()
     if written_frames == 0 or not normalized_path.exists():
-        return False, "OpenCV no escribió frames al MP4 estándar."
-    return True, f"Normalizado con OpenCV ({written_frames} frames)."
+        return False, "OpenCV did not write any frames to the standard MP4."
+    return True, f"Normalized with OpenCV ({written_frames} frames)."
 
 
 def download_clip_via_bridge(
@@ -718,7 +718,7 @@ def download_clip_via_bridge(
     _emit_progress(
         progress_callback,
         "prepare",
-        f"Preparando solicitud para canal {logical_channel} desde {start_dt:%H:%M:%S} hasta {end_dt:%H:%M:%S}.",
+        f"Preparing request for channel {logical_channel} from {start_dt:%H:%M:%S} to {end_dt:%H:%M:%S}.",
     )
 
     env_prefix = " ".join(
@@ -755,21 +755,21 @@ def download_clip_via_bridge(
     _emit_progress(
         progress_callback,
         "server_download",
-        "Descargando video en el servidor Ubuntu con HCNetSDK.",
+        "Downloading video on the Ubuntu server with HCNetSDK.",
     )
     result = _run_subprocess(ssh_command)
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Fallo SSH al descargar clip.")
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "SSH failure while downloading the clip.")
 
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     if not payload.get("ok"):
-        raise RuntimeError(payload.get("error", "El servidor Hikvision no pudo descargar el clip."))
+        raise RuntimeError(payload.get("error", "The Hikvision server could not download the clip."))
 
     local_raw_path = local_target_dir / output_name
     _emit_progress(
         progress_callback,
         "transfer",
-        "Copiando clip del servidor al Mac.",
+        "Copying clip from the server to the Mac.",
     )
     scp_command = [
         "scp",
@@ -784,20 +784,20 @@ def download_clip_via_bridge(
     ]
     scp_result = _run_subprocess(scp_command)
     if scp_result.returncode != 0:
-        raise RuntimeError(scp_result.stderr.strip() or "No se pudo copiar el clip al Mac.")
+        raise RuntimeError(scp_result.stderr.strip() or "Could not copy the clip to the Mac.")
 
     final_path = local_raw_path
     normalized_path = local_target_dir / f"{local_raw_path.stem}_standard.mp4"
     ffmpeg_result = subprocess.CompletedProcess(args=[], returncode=127, stdout="", stderr="ffmpeg no disponible")
-    normalization_note = "Se conserva el clip crudo descargado desde Hikvision para analisis."
+    normalization_note = "Keeping the raw clip downloaded from Hikvision for analysis."
     if normalize_for_review:
         ffmpeg_binary = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-        normalization_note = "Se conserva el clip crudo descargado desde Hikvision."
+        normalization_note = "Keeping the raw clip downloaded from Hikvision."
         if Path(ffmpeg_binary).exists():
             _emit_progress(
                 progress_callback,
                 "normalize",
-                "Convirtiendo video a MP4 estándar con ffmpeg.",
+                "Converting video to standard MP4 with ffmpeg.",
             )
             ffmpeg_command = [
                 ffmpeg_binary,
@@ -815,12 +815,12 @@ def download_clip_via_bridge(
             ffmpeg_result = _run_subprocess(ffmpeg_command)
             if ffmpeg_result.returncode == 0 and normalized_path.exists():
                 final_path = normalized_path
-                normalization_note = "Normalizado con ffmpeg."
+                normalization_note = "Normalized with ffmpeg."
         elif local_raw_path.exists():
             _emit_progress(
                 progress_callback,
                 "normalize",
-                "Convirtiendo video a MP4 estándar con OpenCV.",
+                "Converting video to standard MP4 with OpenCV.",
             )
             ok, note = _normalize_with_opencv(local_raw_path, normalized_path)
             normalization_note = note
@@ -830,7 +830,7 @@ def download_clip_via_bridge(
     _emit_progress(
         progress_callback,
         "done",
-        "Clip listo para reproducir y descargar.",
+        "Clip ready to play and download.",
     )
 
     return {
@@ -872,7 +872,7 @@ def download_clip_via_local_sdk(
     _emit_progress(
         progress_callback,
         "local_hikvision_sdk",
-        f"Descargando Hikvision localmente con HCNetSDK canal {logical_channel}.",
+        f"Downloading from Hikvision locally with HCNetSDK, channel {logical_channel}.",
     )
 
     env = os.environ.copy()
@@ -901,30 +901,30 @@ def download_clip_via_local_sdk(
         env=env,
     )
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Fallo descarga local Hikvision.")
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Local Hikvision download failed.")
 
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     if not payload.get("ok"):
-        raise RuntimeError(payload.get("error", "HCNetSDK local no pudo descargar el clip."))
+        raise RuntimeError(payload.get("error", "Local HCNetSDK could not download the clip."))
 
     sdk_output_path = Path(payload["remote_path"])
     if sdk_output_path != local_raw_path and sdk_output_path.exists():
         shutil.copy2(sdk_output_path, local_raw_path)
     if not local_raw_path.exists() or local_raw_path.stat().st_size <= 0:
-        raise RuntimeError("HCNetSDK local reporto OK, pero el archivo local no existe o esta vacio.")
+        raise RuntimeError("Local HCNetSDK reported OK, but the local file is missing or empty.")
 
     final_path = local_raw_path
     normalized_path = local_target_dir / f"{local_raw_path.stem}_standard.mp4"
     ffmpeg_result = subprocess.CompletedProcess(args=[], returncode=127, stdout="", stderr="ffmpeg no disponible")
-    normalization_note = "Se conserva el clip crudo descargado desde Hikvision para analisis."
+    normalization_note = "Keeping the raw clip downloaded from Hikvision for analysis."
     if normalize_for_review:
         ffmpeg_binary = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
-        normalization_note = "Se conserva el clip crudo descargado desde Hikvision."
+        normalization_note = "Keeping the raw clip downloaded from Hikvision."
         if Path(ffmpeg_binary).exists():
             _emit_progress(
                 progress_callback,
                 "normalize",
-                "Convirtiendo video a MP4 estandar con ffmpeg.",
+                "Converting video to standard MP4 with ffmpeg.",
             )
             ffmpeg_command = [
                 ffmpeg_binary,
@@ -942,12 +942,12 @@ def download_clip_via_local_sdk(
             ffmpeg_result = _run_subprocess(ffmpeg_command)
             if ffmpeg_result.returncode == 0 and normalized_path.exists():
                 final_path = normalized_path
-                normalization_note = "Normalizado con ffmpeg."
+                normalization_note = "Normalized with ffmpeg."
         elif local_raw_path.exists():
             _emit_progress(
                 progress_callback,
                 "normalize",
-                "Convirtiendo video a MP4 estandar con OpenCV.",
+                "Converting video to standard MP4 with OpenCV.",
             )
             ok, note = _normalize_with_opencv(local_raw_path, normalized_path)
             normalization_note = note
@@ -957,7 +957,7 @@ def download_clip_via_local_sdk(
     _emit_progress(
         progress_callback,
         "done",
-        "Clip Hikvision listo para analizar.",
+        "Hikvision clip ready to analyze.",
     )
 
     return {

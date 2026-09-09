@@ -379,7 +379,7 @@ def download_clip_via_sdk(
     combined_output = "\n".join(part for part in [result.stdout.strip(), result.stderr.strip()] if part).strip()
     match = DOWNLOAD_OK_PATTERN.search(combined_output)
     if result.returncode != 0 or not match:
-        raise RuntimeError(combined_output or "No se pudo descargar el clip Dahua por SDK.")
+        raise RuntimeError(combined_output or "Could not download the Dahua clip via SDK.")
 
     final_path = Path(match.group("path")).expanduser()
     if not final_path.exists():
@@ -531,7 +531,7 @@ def fetch_snapshot_via_rtsp(
 ) -> Path:
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if not Path(ffmpeg_bin).exists():
-        raise FileNotFoundError("No encontré ffmpeg para capturar miniaturas RTSP.")
+        raise FileNotFoundError("Could not find ffmpeg to capture RTSP thumbnails.")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     rtsp_url = build_rtsp_url(
@@ -556,7 +556,7 @@ def fetch_snapshot_via_rtsp(
     ]
     result = subprocess.run(command, text=True, capture_output=True, check=False)
     if result.returncode != 0 or not output_path.exists():
-        raise RuntimeError(result.stderr.strip() or "No se pudo capturar snapshot RTSP.")
+        raise RuntimeError(result.stderr.strip() or "Could not capture RTSP snapshot.")
     return output_path
 
 
@@ -1018,17 +1018,17 @@ def download_clip_via_bridge_dahua(
         f"{bridge.ssh_user}@{bridge.ssh_host}",
         remote_command,
     ]
-    _emit("server_download", "Descargando clip en el servidor Ubuntu con Dahua NetSDK.")
+    _emit("server_download", "Downloading clip on the Ubuntu server with Dahua NetSDK.")
     result = subprocess.run(ssh_cmd, text=True, capture_output=True, check=False)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.strip() or result.stdout.strip() or "Fallo SSH en descarga Dahua.")
 
     payload = json.loads(result.stdout.strip().splitlines()[-1])
     if not payload.get("ok"):
-        raise RuntimeError(payload.get("error", "El servidor Dahua no pudo descargar el clip."))
+        raise RuntimeError(payload.get("error", "The Dahua server could not download the clip."))
 
     local_path = local_target_dir / output_name
-    _emit("transfer", "Copiando clip Dahua del servidor al Mac.")
+    _emit("transfer", "Copying Dahua clip from the server to the Mac.")
     scp_cmd = [
         "scp",
         "-o",
@@ -1042,7 +1042,7 @@ def download_clip_via_bridge_dahua(
     ]
     scp_res = subprocess.run(scp_cmd, text=True, capture_output=True, check=False)
     if scp_res.returncode != 0:
-        raise RuntimeError(scp_res.stderr.strip() or "No se pudo copiar el clip Dahua al Mac.")
+        raise RuntimeError(scp_res.stderr.strip() or "Could not copy the Dahua clip to the Mac.")
 
     return {
         "ok": True,

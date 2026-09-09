@@ -117,6 +117,16 @@ EARLY_STOP_MIN_MATCH_SCORE = float(os.getenv("INNOVA_EARLY_STOP_MIN_MATCH_SCORE"
 EARLY_STOP_PATIENCE_SECONDS = float(os.getenv("INNOVA_EARLY_STOP_PATIENCE_SECONDS", "4.0") or 4.0)
 EARLY_STOP_MIN_SECONDS = float(os.getenv("INNOVA_EARLY_STOP_MIN_SECONDS", "2.0") or 2.0)
 
+# El operador escribe la hora del NVR, no la suya. Un NVR en Florida va una hora
+# adelante de Bogota, y el guardia de "solo el pasado" comparaba contra el reloj
+# local del runtime, bloqueando busquedas que alli ya ocurrieron. 26 h es la
+# diferencia maxima posible entre dos zonas horarias del mundo (UTC-12 a UTC+14),
+# asi que esta tolerancia cubre cualquier NVR sin necesitar su zona.
+# Pendiente: leer la hora real del equipo y validar contra ella.
+FUTURE_RANGE_TOLERANCE_HOURS = float(
+    os.getenv("INNOVA_FUTURE_RANGE_TOLERANCE_HOURS", "26") or 26
+)
+
 BACKEND_API_BASE_URL = os.getenv("INNOVA_BACKEND_API_URL", "http://127.0.0.1:8080/api").rstrip("/")
 PUBLIC_API_BASE_URL = os.getenv("INNOVA_PUBLIC_API_BASE_URL", "").strip().rstrip("/")
 NVR_PROFILES_PATH = Path(os.getenv("INNOVA_NVR_PROFILES_PATH", str(RESOURCES_DIR / "nvr_profiles.local.json")))
