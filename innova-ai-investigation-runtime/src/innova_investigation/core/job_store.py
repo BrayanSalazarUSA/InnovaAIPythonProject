@@ -29,6 +29,10 @@ class JobState:
     result: dict[str, Any] | None = None
     partial_result: dict[str, Any] | None = None
     cancel_requested: bool = False
+    # Detalle estructurado de una falla: que sonda, que hora se pidio, que
+    # respondio el equipo y cuantos intentos se hicieron. Sin esto la UI solo
+    # puede decir "fallo" y el operador queda ciego.
+    failure: dict[str, Any] | None = None
     base_url: str = ""
     job_dir: Path = field(default_factory=Path)
     performance: dict[str, Any] = field(default_factory=dict)
@@ -45,6 +49,12 @@ class JobState:
         }
         if self.status == "error":
             payload["error"] = self.error or "Job failed"
+            if self.failure:
+                payload["failure"] = self.failure
+            # Una corrida fallida conserva lo que alcanzo a analizar. Antes se
+            # perdia: el operador veia el error sin las sondas ya descargadas.
+            if self.partial_result is not None:
+                payload["partialResult"] = self.partial_result
         if self.status == "cancelled":
             payload["cancelled"] = True
         if self.status == "running" and self.partial_result is not None:

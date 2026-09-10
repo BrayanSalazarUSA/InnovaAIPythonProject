@@ -82,6 +82,22 @@ from .services.person_detection_service import (
 )
 
 
+class _ProbeDownloadError(Exception):
+    """No se pudo bajar el microclip de una sonda, con todo el contexto.
+
+    El operador necesita saber QUE momento no se pudo bajar y QUE respondio el
+    equipo, no solo que "fallo el descubrimiento". Este error carga eso para que
+    el handler final arme un mensaje util y la UI pueda mostrarlo.
+    """
+
+    def __init__(self, *, label: str, channel: int, attempts: list[dict[str, Any]]) -> None:
+        self.label = label
+        self.channel = channel
+        self.attempts = attempts
+        last_error = attempts[-1].get("error", "") if attempts else ""
+        super().__init__(last_error or "Could not download the microclip.")
+
+
 class _JobCancelled(Exception):
     """El investigador pidio cancelar; no es un fallo.
 
@@ -94,6 +110,11 @@ class _JobCancelled(Exception):
 OUTPUT_ROOT = runtime_config.OUTPUT_DIR / "api_jobs"
 STATIC_DISCOVERY_DEFAULT_MICROCLIP_SECONDS = 8.0
 STATIC_DISCOVERY_MAX_MICROCLIP_SECONDS = 30.0
+# Reintentos de descarga por sonda. Un fallo transitorio se resuelve repitiendo
+# el mismo instante; un hueco de grabacion no, y por eso el tercer intento se
+# corre unos segundos hacia adentro del rango. El presupuesto es por job.
+STATIC_PROBE_RETRY_BUDGET = 8
+STATIC_PROBE_RETRY_NUDGE_SECONDS = 20.0
 STATIC_DISCOVERY_MIN_TARGET_WINDOW_SECONDS = 30.0
 STATIC_DISCOVERY_MAX_ITERATIONS = 24
 STATIC_DISCOVERY_MAX_SAFE_CANDIDATE_WINDOW_SECONDS = max(
@@ -1355,6 +1376,99 @@ async def start_static_object_discovery(
                         probe_end = min(end_dt, probe_start + desired)
                     return probe_start, probe_end
 
+                # Reintentos de descarga.
+                #
+                # Una sola descarga fallida mataba el barrido completo: 16 horas
+                # de busqueda perdidas porque el NVR no entrego un microclip de
+                # 8 s. Hay dos causas distintas y cada una tiene su remedio:
+                #
+                #   - Fallo transitorio del SDK o del tunel SSH -> reintentar
+                #     el mismo instante suele bastar.
+                #   - No hay grabacion en ese instante (hueco del NVR) -> el
+                #     mismo instante nunca va a funcionar; hay que correrse unos
+                #     segundos hacia adentro del rango.
+                #
+                # El presupuesto global evita que un NVR caido convierta un
+                # barrido de 13 sondas en 40 descargas fallidas.
+                retry_budget = STATIC_PROBE_RETRY_BUDGET
+
+                def download_probe_with_retries(
+                    probe_start: datetime,
+                    probe_end: datetime,
+                    target_dir: Path,
+                    label: str,
+                ) -> dict[str, Any]:
+                    nonlocal retry_budget
+                    attempts: list[dict[str, Any]] = []
+                    span = probe_end - probe_start
+                    range_middle = start_dt + (end_dt - start_dt) / 2
+                    # Hacia adentro del rango: si la sonda esta al final, se
+                    # corre hacia atras; si esta al principio, hacia adelante.
+                    nudge = timedelta(seconds=STATIC_PROBE_RETRY_NUDGE_SECONDS)
+                    if probe_start >= range_middle:
+                        nudge = -nudge
+
+                    plans: list[tuple[datetime, datetime, str]] = [
+                        (probe_start, probe_end, "same_moment"),
+                        (probe_start, probe_end, "same_moment_retry"),
+                    ]
+                    nudged_start = probe_start + nudge
+                    nudged_end = nudged_start + span
+                    if start_dt <= nudged_start and nudged_end <= end_dt:
+                        plans.append((nudged_start, nudged_end, "nudged"))
+
+                    for index, (attempt_start, attempt_end, kind) in enumerate(plans):
+                        if index > 0:
+                            if retry_budget <= 0:
+                                break
+                            retry_budget -= 1
+                            _update_job(
+                                job_id,
+                                stage="static_probe",
+                                detail=(
+                                    f"Retrying the {_dt_to_payload(attempt_start)} microclip "
+                                    f"(attempt {index + 1} of {len(plans)})."
+                                ),
+                            )
+                        if _job_cancel_requested(job_id):
+                            raise _JobCancelled()
+                        attempt_started = time.perf_counter()
+                        try:
+                            return _download_investigation_clip(
+                                vendor=normalized_vendor,
+                                bridge=bridge,
+                                host=resolved_host,
+                                sdk_port=resolved_sdk_port,
+                                username=resolved_user,
+                                password=resolved_pass,
+                                logical_channel=int(logicalChannel),
+                                start_dt=attempt_start,
+                                end_dt=attempt_end,
+                                local_target_dir=target_dir,
+                                nvr_id=str(nvrId or "").strip(),
+                                nvr_name=resolved_nvr_name,
+                                camera_id=str(cameraId or "").strip(),
+                                camera_name=str(cameraName or "").strip(),
+                                progress_callback=lambda s, d: _update_job(job_id, stage=s, detail=d),
+                            )
+                        except _JobCancelled:
+                            raise
+                        except Exception as exc:
+                            attempts.append(
+                                {
+                                    "kind": kind,
+                                    "startDt": _dt_to_payload(attempt_start),
+                                    "endDt": _dt_to_payload(attempt_end),
+                                    "seconds": round(time.perf_counter() - attempt_started, 2),
+                                    "error": str(exc),
+                                }
+                            )
+                    raise _ProbeDownloadError(
+                        label=label,
+                        channel=int(logicalChannel),
+                        attempts=attempts,
+                    )
+
                 # Progreso en vivo del barrido.
                 #
                 # Hasta ahora los checks solo salian al final, dentro de result,
@@ -1424,22 +1538,11 @@ async def start_static_object_discovery(
                         channel=int(logicalChannel),
                         requestedSeconds=round(probe_seconds, 2),
                     ):
-                        clip_result = _download_investigation_clip(
-                            vendor=normalized_vendor,
-                            bridge=bridge,
-                            host=resolved_host,
-                            sdk_port=resolved_sdk_port,
-                            username=resolved_user,
-                            password=resolved_pass,
-                            logical_channel=int(logicalChannel),
-                            start_dt=probe_start,
-                            end_dt=probe_end,
-                            local_target_dir=check_downloads_dir,
-                            nvr_id=str(nvrId or "").strip(),
-                            nvr_name=resolved_nvr_name,
-                            camera_id=str(cameraId or "").strip(),
-                            camera_name=str(cameraName or "").strip(),
-                            progress_callback=lambda s, d: _update_job(job_id, stage=s, detail=d),
+                        clip_result = download_probe_with_retries(
+                            probe_start,
+                            probe_end,
+                            check_downloads_dir,
+                            label,
                         )
                     clip_path = ensure_openable_clip(
                         Path(clip_result["final_local_path"]),
@@ -1907,13 +2010,37 @@ async def start_static_object_discovery(
                 time.perf_counter() - runner_started,
                 status="error",
             )
+            # "Static temporal discovery failed." no le sirve a nadie. Si sabemos
+            # que sonda fallo y que respondio el equipo, lo decimos.
+            failure_payload: dict[str, Any] | None = None
+            if isinstance(exc, _ProbeDownloadError):
+                moment = ""
+                if exc.attempts:
+                    moment = str(exc.attempts[0].get("startDt") or "")
+                detail_message = (
+                    f"Could not download the {moment or exc.label} microclip on channel "
+                    f"{exc.channel} after {len(exc.attempts)} attempt(s). "
+                    "The NVR may have no recording at that moment."
+                )
+                failure_payload = {
+                    "kind": "probe_download",
+                    "probeLabel": exc.label,
+                    "channel": exc.channel,
+                    "requestedStart": moment,
+                    "attempts": exc.attempts,
+                    "vendorError": str(exc),
+                }
+            else:
+                detail_message = "Static temporal discovery failed."
+                failure_payload = {"kind": "unexpected", "vendorError": str(exc)}
             with JOBS_LOCK:
                 job2 = JOBS.get(job_id)
                 if job2:
                     job2.status = "error"
                     job2.stage = "error"
-                    job2.detail = "Static temporal discovery failed."
+                    job2.detail = detail_message
                     job2.error = str(exc)
+                    job2.failure = failure_payload
                     job2.progress = min(float(job2.progress or 0.0), 0.99)
                     job2.updated_at = _now_iso()
                     _persist_job_state(job2)
