@@ -45,6 +45,10 @@ router = APIRouter(prefix="/api/investigation/person-tracking", tags=["person-tr
 OUTPUT_ROOT = runtime_config.OUTPUT_DIR / "api_jobs"
 
 # La ROI del operador tiene que cubrir algo de persona, pero no medio frame.
+# Tope de fotos de referencia extra. Tres angulos ya aportan; mas alla el
+# rendimiento no compensa y el operador rara vez tiene mas.
+MAX_EXTRA_REFERENCE_IMAGES = 3
+
 MIN_ROI_AREA = 0.0008
 MAX_ROI_AREA = 0.90
 
@@ -119,6 +123,11 @@ async def start_person_tracking_search(
     request: Request,
     background: BackgroundTasks,
     queryImage: UploadFile = File(...),
+    # Fotos adicionales de la MISMA persona. El motor ya sabe trabajar con varias
+    # (ReferenceGallery.add_positive_crop), solo faltaba que el endpoint las
+    # dejara entrar: mas angulos y mas poses mejoran el match. Opcional, asi que
+    # quien mande una sola imagen sigue funcionando igual que antes.
+    extraQueryImages: list[UploadFile] = File(default=[]),
     vendor: str = Form(""),
     host: str = Form(""),
     httpPort: int = Form(0),
@@ -231,6 +240,23 @@ async def start_person_tracking_search(
     with reference_path.open("wb") as handle:
         shutil.copyfileobj(queryImage.file, handle)
 
+    extra_reference_paths: list[str] = []
+    for index, extra in enumerate(extraQueryImages or [], start=1):
+        if extra is None or not getattr(extra, "filename", ""):
+            continue
+        if len(extra_reference_paths) >= MAX_EXTRA_REFERENCE_IMAGES:
+            break
+        safe_name = Path(extra.filename or f"extra_{index}.jpg").name
+        extra_path = job_dir / f"query_extra_{index:02d}_{safe_name}"
+        try:
+            with extra_path.open("wb") as handle:
+                shutil.copyfileobj(extra.file, handle)
+            extra_reference_paths.append(str(extra_path))
+        except Exception:
+            # Una foto extra que no se pudo guardar no vale tumbar el caso: la
+            # referencia principal alcanza para trabajar.
+            continue
+
     params = PersonTrackingParams(
         vendor=normalized_vendor,
         host=resolved_host,
@@ -281,6 +307,7 @@ async def start_person_tracking_search(
         params=params,
         reference_image_path=reference_path,
         roi=roi,
+        inherited_positives=extra_reference_paths or None,
     )
 
     return {

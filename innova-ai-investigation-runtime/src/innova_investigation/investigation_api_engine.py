@@ -663,6 +663,11 @@ def probe_static_object_clip(
     best_change_score = 0.0
     best_combined_score = 0.0
     best_similarity_score = 0.0
+    # Lo mas cerca que estuvo el objeto SIN llegar al umbral, a lo largo de todo
+    # el clip. Es el dato que faltaba para que la UI deje de decir 0.000 cuando
+    # en realidad quedo a centesimas.
+    best_rejected_score = 0.0
+    best_rejected_bound = 0.0
     best_dark_object_score = 0.0
     best_dark_area_fraction = 0.0
     best_largest_dark_component = 0.0
@@ -710,6 +715,9 @@ def probe_static_object_clip(
                     first_roi_image = roi_image.copy()
             processed_frame, resize_ratio = resize_for_processing(search_frame)
             candidates = searcher.search(processed_frame, query_signature)
+            rejection = getattr(searcher, "last_rejection", None) or {}
+            best_rejected_score = max(best_rejected_score, float(rejection.get("best_score", 0.0) or 0.0))
+            best_rejected_bound = max(best_rejected_bound, float(rejection.get("best_upper_bound", 0.0) or 0.0))
             candidate = candidates[0] if candidates else None
             similarity_score = float(candidate.final_score) if candidate is not None else 0.0
             if baseline_roi_image is not None and roi_image is not None:
@@ -1124,6 +1132,12 @@ def probe_static_object_clip(
         "preview_frame_path": preview_frame_path,
         "changeScore": round(float(best_change_score), 4),
         "similarityScore": round(float(best_similarity_score), 4),
+        # Que tan cerca estuvo lo mejor que NO paso el umbral. bestRejectedScore
+        # es un score real; bestRejectedBound es una cota para los candidatos que
+        # se cortaron antes de calcular features (su score real es menor o igual).
+        "bestRejectedScore": round(float(best_rejected_score), 4),
+        "bestRejectedBound": round(float(best_rejected_bound), 4),
+        "effectiveThreshold": round(float(effective_similarity_threshold), 4),
         "baselineSimilarityScore": round(float(baseline_similarity), 4) if baseline_similarity_score is not None else None,
         "similarityDelta": round(float(similarity_delta), 4),
         "darkObjectScore": round(float(best_dark_object_score), 4),

@@ -618,6 +618,9 @@ def _lighten_static_check(check: dict[str, Any]) -> dict[str, Any]:
         "roi": check.get("roi"),
         "changeScore": check.get("changeScore"),
         "similarityScore": check.get("similarityScore"),
+        "bestRejectedScore": check.get("bestRejectedScore"),
+        "bestRejectedBound": check.get("bestRejectedBound"),
+        "effectiveThreshold": check.get("effectiveThreshold"),
         "baselineSimilarityScore": check.get("baselineSimilarityScore"),
         "similarityDelta": check.get("similarityDelta"),
         "darkObjectScore": check.get("darkObjectScore"),
@@ -688,6 +691,12 @@ def _lighten_static_check(check: dict[str, Any]) -> dict[str, Any]:
             "visualSupportThreshold": probe.get("visualSupportThreshold"),
             "changeScore": probe.get("changeScore"),
             "similarityScore": probe.get("similarityScore"),
+            # Lo que antes se tiraba: que tan cerca estuvo el mejor candidato
+            # rechazado. Sin esto un 0.000 no distingue "no se parece en nada"
+            # de "fallo por cuatro centesimas".
+            "bestRejectedScore": probe.get("bestRejectedScore"),
+            "bestRejectedBound": probe.get("bestRejectedBound"),
+            "effectiveThreshold": probe.get("effectiveThreshold"),
             "baselineSimilarityScore": probe.get("baselineSimilarityScore"),
             "similarityDelta": probe.get("similarityDelta"),
             "darkObjectScore": probe.get("darkObjectScore"),
@@ -1330,7 +1339,14 @@ async def start_static_object_discovery(
         updated_at=_now_iso(),
         status="running",
         stage="prepare",
-        detail="Job created. Starting static temporal discovery...",
+        # El canal y la camara que el RUNTIME recibio, no los que la pantalla
+        # cree haber mandado. Si no coinciden, el investigador lo ve en la
+        # consola en vez de descubrirlo tres jobs despues.
+        detail=(
+            f"Job created. Searching channel {int(logicalChannel)}"
+            + (f" ({str(cameraName).strip()})" if str(cameraName or '').strip() else "")
+            + "..."
+        ),
         progress=0.02,
         base_url=base_url,
         job_dir=job_dir,

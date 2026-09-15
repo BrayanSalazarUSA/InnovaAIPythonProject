@@ -63,6 +63,20 @@ class SimilaritySearcher:
         )
 
     def search(self, frame: np.ndarray, query: QuerySignature) -> list[MatchCandidate]:
+        # Ademas de los candidatos aceptados, se guarda que tan cerca estuvo el
+        # MEJOR rechazado.
+        #
+        # Hasta ahora un score por debajo del umbral se descartaba y desaparecia,
+        # asi que la UI recibia 0.000 tanto si el objeto no se parecia en nada
+        # como si habia quedado a cuatro centesimas. Sin ese numero el operador
+        # no puede decidir si bajar el umbral o cambiar la foto.
+        #
+        # Esto NO cambia que se devuelve: el filtrado es identico. Solo anota.
+        self.last_rejection = {
+            "best_score": 0.0,        # score real de un candidato que llego al final
+            "best_upper_bound": 0.0,  # cota de los que se cortaron antes de ORB
+            "examined": 0,
+        }
         if frame.size == 0:
             return []
 
@@ -87,7 +101,12 @@ class SimilaritySearcher:
                 + (feature_weight * 1.0)
                 + (structure_weight * structure_score)
             )
+            self.last_rejection["examined"] += 1
             if max_possible_score < config.SIMILARITY_THRESHOLD:
+                # Se corta antes de calcular ORB: el score real es desconocido
+                # pero nunca mayor que este. Se guarda como cota superior.
+                if max_possible_score > self.last_rejection["best_upper_bound"]:
+                    self.last_rejection["best_upper_bound"] = float(max_possible_score)
                 continue
 
             feature_score = self._compare_features(query, crop)
@@ -99,6 +118,9 @@ class SimilaritySearcher:
             )
 
             if final_score < config.SIMILARITY_THRESHOLD:
+                # Aqui el score si es el definitivo.
+                if final_score > self.last_rejection["best_score"]:
+                    self.last_rejection["best_score"] = float(final_score)
                 continue
 
             scored_candidates.append(
