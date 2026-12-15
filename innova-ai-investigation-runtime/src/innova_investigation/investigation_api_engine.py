@@ -371,6 +371,28 @@ def ensure_openable_clip(video_path: Path, *, output_dir: Path) -> Path:
     return converted
 
 
+def _is_degenerate_decoded_frame(frame: Any) -> bool:
+    """Detect frames produced from a bad NVR keyframe seek.
+
+    Hikvision/Dahua playback clips often use long GOPs. When a decoder starts on
+    a P/B frame without the needed reference, the result can be a flat gray or
+    magenta residual image. Those frames are technically openable, but they are
+    useless as report evidence.
+    """
+    if frame is None:
+        return True
+    try:
+        if frame.size == 0:
+            return True
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if float(gray.std()) > 12.0:
+            return False
+        saturation = float(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[:, :, 1].mean())
+        return saturation < 4.0
+    except Exception:
+        return True
+
+
 def extract_video_segment(
     *,
     source_video: Path,
@@ -378,7 +400,9 @@ def extract_video_segment(
     start_seconds: float,
     end_seconds: float,
 ) -> Path:
-    def _is_valid_segment(path: Path) -> bool:
+    requested_duration = max(0.0, float(end_seconds) - float(start_seconds))
+
+    def _is_valid_segment(path: Path, *, require_clean_sample: bool = True) -> bool:
         if not path.exists():
             return False
         try:
@@ -389,27 +413,61 @@ def extract_video_segment(
         capture = cv2.VideoCapture(str(path))
         is_openable = capture.isOpened()
         total_frames = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0) if is_openable else 0
+        fps = float(capture.get(cv2.CAP_PROP_FPS) or 0.0) if is_openable else 0.0
+        if not is_openable or total_frames <= 0:
+            capture.release()
+            return False
+        if requested_duration >= 4.0 and fps > 0:
+            actual_duration = total_frames / fps
+            # A one-second playable file is still bad evidence when we asked
+            # for a real sighting clip. Reject it so the caller can fall back
+            # or fail instead of publishing an empty-looking video.
+            if actual_duration < min(3.0, requested_duration * 0.45):
+                capture.release()
+                return False
+        if require_clean_sample and total_frames > 0:
+            # Validate a few points, not only the first frame. Some NVR clips
+            # start with a broken P-frame but recover a moment later; others
+            # look valid to OpenCV while still being the gray/magenta residue
+            # that confused the review modal.
+            sample_indexes = sorted({
+                0,
+                max(0, total_frames // 2),
+                max(0, total_frames - 1),
+            })
+            clean_samples = 0
+            for index in sample_indexes:
+                capture.set(cv2.CAP_PROP_POS_FRAMES, index)
+                ok, frame = capture.read()
+                if ok and frame is not None and not _is_degenerate_decoded_frame(frame):
+                    clean_samples += 1
+            if clean_samples == 0:
+                capture.release()
+                return False
         capture.release()
-        return is_openable and total_frames > 0
+        return True
 
     output_video.parent.mkdir(parents=True, exist_ok=True)
     analysis_source = _prefer_native_clip_variant(source_video)
+    segment_duration = max(0.05, requested_duration)
 
     ffmpeg_bin = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
     if Path(ffmpeg_bin).exists():
         command = [
             ffmpeg_bin,
             "-y",
-            "-ss",
-            f"{start_seconds:.3f}",
-            "-to",
-            f"{end_seconds:.3f}",
             "-i",
             str(analysis_source),
+            "-ss",
+            f"{start_seconds:.3f}",
+            "-t",
+            f"{segment_duration:.3f}",
             "-c:v",
             "libx264",
             "-pix_fmt",
             "yuv420p",
+            "-avoid_negative_ts",
+            "make_zero",
             "-movflags",
             "+faststart",
             "-an",
@@ -424,6 +482,10 @@ def extract_video_segment(
             except Exception:
                 pass
 
+    # Last-resort extraction without random seeking. This is slower, but it
+    # decodes from the beginning of the source clip, preserving GOP references.
+    # For evidence clips this is preferable to publishing a playable-but-empty
+    # or magenta/gray segment.
     capture = cv2.VideoCapture(str(analysis_source))
     if not capture.isOpened():
         raise RuntimeError(f"No se pudo abrir el clip base: {analysis_source}")
@@ -433,13 +495,13 @@ def extract_video_segment(
     start_frame = max(0, int(round(start_seconds * fps)))
     end_frame = max(start_frame + 1, int(round(end_seconds * fps)))
     writer = cv2.VideoWriter(str(output_video), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
-    capture.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-    frame_index = start_frame
+    frame_index = 0
     while frame_index < end_frame:
         ok, frame = capture.read()
         if not ok or frame is None:
             break
-        writer.write(frame)
+        if frame_index >= start_frame:
+            writer.write(frame)
         frame_index += 1
     writer.release()
     capture.release()

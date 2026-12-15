@@ -219,13 +219,13 @@ def build_report_artifacts(job: JobState, result: dict[str, Any]) -> dict[str, A
             url = media_url_from_payload(job, track_clip)
             if url:
                 artifacts["person_tracking_source_clip_url"] = url
-                artifacts["person_tracking_clip_url"] = url
 
         tracking_clip = person_track.get("tracking_clip")
         if isinstance(tracking_clip, dict):
             url = media_url_from_payload(job, tracking_clip)
             if url:
                 artifacts["person_tracking_moment_clip_url"] = url
+                artifacts["person_tracking_clip_url"] = url
 
         track_deep = person_track.get("deep")
         if isinstance(track_deep, dict):

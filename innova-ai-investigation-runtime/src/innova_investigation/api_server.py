@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -32,6 +33,8 @@ from .core.job_store import (
     record_job_metric as _record_job_metric,
     update_job as _update_job,
     update_job_partial as _update_job_partial,
+    cleanup_expired_jobs as _cleanup_expired_jobs,
+    restore_jobs as _restore_jobs,
 )
 from .core.vendor import normalize_vendor as _normalize_vendor
 from .bridges.dahua import (
@@ -161,6 +164,10 @@ def _parse_iso_dt(value: str) -> datetime:
 
 
 ENGINE_LOCK = threading.Lock()
+LOGGER = logging.getLogger(__name__)
+RETENTION_SWEEP_INTERVAL_SECONDS = 6 * 60 * 60
+_RETENTION_STOP = threading.Event()
+_retention_thread: threading.Thread | None = None
 
 
 def _enrich_deep_matches(deep_report: dict[str, Any], *, deep_start: float) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
@@ -890,6 +897,46 @@ app.include_router(bridge_router)
 app.include_router(job_router)
 app.include_router(artifact_router)
 app.include_router(person_tracking_router)
+
+
+@app.on_event("startup")
+def restore_persisted_runtime_jobs() -> None:
+    """Recupera el catalogo de jobs y aplica retencion solo a trabajos nuevos."""
+    output_root = runtime_config.OUTPUT_DIR / "api_jobs"
+    cleanup = _cleanup_expired_jobs(
+        output_root,
+        retention_days=runtime_config.JOB_RETENTION_DAYS,
+    )
+    restored = _restore_jobs(output_root)
+    LOGGER.info("Runtime job recovery: cleanup=%s restored=%s", cleanup, restored)
+
+    global _retention_thread
+    if runtime_config.JOB_RETENTION_DAYS <= 0:
+        return
+    if _retention_thread is not None and _retention_thread.is_alive():
+        return
+
+    _RETENTION_STOP.clear()
+
+    def retention_loop() -> None:
+        while not _RETENTION_STOP.wait(RETENTION_SWEEP_INTERVAL_SECONDS):
+            stats = _cleanup_expired_jobs(
+                output_root,
+                retention_days=runtime_config.JOB_RETENTION_DAYS,
+            )
+            LOGGER.info("Runtime job retention sweep: %s", stats)
+
+    _retention_thread = threading.Thread(
+        target=retention_loop,
+        name="runtime-job-retention",
+        daemon=True,
+    )
+    _retention_thread.start()
+
+
+@app.on_event("shutdown")
+def stop_job_retention_sweep() -> None:
+    _RETENTION_STOP.set()
 
 
 @app.post("/api/investigation/roi-interaction-search")

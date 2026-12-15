@@ -253,14 +253,23 @@ def create_case(
     gate_distance: float,
     leg: CaseLeg,
     now: str,
+    positive_paths: list[str] | None = None,
 ) -> CaseState:
+    # La primera camara puede arrancar con una foto y hasta tres vistas extra.
+    # Todas deben sobrevivir al salto de camara: guardar solo ``reference_path``
+    # hacia que el caso perdiera las fotos adicionales al crear el siguiente job.
+    positives: list[str] = []
+    for path in [reference_path, *(positive_paths or [])]:
+        normalized = str(path or "").strip()
+        if normalized and normalized not in positives:
+            positives.append(normalized)
     state = CaseState(
         case_id=root_job_id,
         root_job_id=root_job_id,
         created_at=now,
         updated_at=now,
         legs=[leg],
-        positives=[reference_path] if reference_path else [],
+        positives=positives,
         match_threshold=match_threshold,
         gate_distance=gate_distance,
         reference_path=reference_path,

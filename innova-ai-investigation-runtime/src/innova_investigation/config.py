@@ -32,6 +32,12 @@ DOCS_DIR = PROJECT_ROOT / "docs"
 VENDOR_DIR = PROJECT_ROOT / "vendor"
 SDK_ARCHIVES_DIR = VENDOR_DIR / "sdk_archives"
 
+# Los jobs historicos no se tocan: job_store solo aplica esta retencion a los
+# trabajos nuevos que llevan la marca ``retentionEligible``. El usuario puede
+# limpiar el archivo anterior manualmente sin competir con el runtime.
+JOB_RETENTION_DAYS = max(0, int(float(os.getenv("INNOVA_JOB_RETENTION_DAYS", "30") or 30)))
+MIN_FREE_DISK_GB = max(0.1, float(os.getenv("INNOVA_MIN_FREE_DISK_GB", "5") or 5))
+
 DEFAULT_QUERY_IMAGE_PATH = RESOURCES_DIR / "examples" / "sanctuary-debris.png"
 DEFAULT_VIDEO_PATH = RESOURCES_DIR / "videos" / "sanctuary-debris.mp4"
 QUERY_IMAGE_PATH = DEFAULT_QUERY_IMAGE_PATH

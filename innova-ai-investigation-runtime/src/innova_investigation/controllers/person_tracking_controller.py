@@ -25,15 +25,18 @@ from ..integrations.nvr_profiles import (
     load_backend_nvr_profile,
     load_backend_nvr_profile_by_hint,
 )
+from ..person_tracking.case_store import load_case
 from ..schemas.person_tracking import (
     ConfirmSegmentRequest,
     NextCameraRequest,
     PersonTrackingParams,
 )
 from ..services.artifact_service import resolve_public_api_base
+from ..services.job_service import get_or_restore_job
 from ..services.person_tracking_service import (
     confirm_segment,
     get_case_timeline,
+    persist_person_tracking_retry_context,
     resolve_nvr_credentials,
     run_person_tracking_job,
     suggest_next_window,
@@ -301,6 +304,14 @@ async def start_person_tracking_search(
         JOBS[job_id] = job
         persist_job_state(job)
 
+    persist_person_tracking_retry_context(
+        job_dir,
+        params,
+        reference_image_path=reference_path,
+        roi=roi,
+        inherited_positives=extra_reference_paths or None,
+    )
+
     background.add_task(
         run_person_tracking_job,
         job_id=job_id,
@@ -331,6 +342,187 @@ async def start_person_tracking_search(
 # objetivo desde el primer frame.
 
 
+def _retry_windows_from_state(
+    context: dict[str, Any],
+    summary: dict[str, Any],
+    *,
+    interrupted: bool,
+) -> list[dict[str, str]]:
+    """Devuelve solo huecos; nunca repite bloques ya confirmados como procesados."""
+    failed = summary.get("failedBlocks") if isinstance(summary.get("failedBlocks"), list) else []
+    windows: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in failed:
+        if not isinstance(item, dict):
+            continue
+        start = str(item.get("startDt") or "")
+        end = str(item.get("endDt") or "")
+        if start and end and (start, end) not in seen:
+            seen.add((start, end))
+            windows.append({"startDt": start, "endDt": end})
+    if not interrupted:
+        return windows
+
+    try:
+        cursor = _parse_iso_dt(str(context.get("startDt") or ""))
+        end_dt = _parse_iso_dt(str(context.get("endDt") or ""))
+        chunk_delta = timedelta(minutes=float(context.get("chunkMinutes") or 12.0))
+    except Exception:
+        return windows
+
+    processed = {
+        (str(item.get("startDt") or ""), str(item.get("endDt") or ""))
+        for item in (summary.get("processedBlocks") or [])
+        if isinstance(item, dict)
+    }
+    while cursor < end_dt:
+        block_end = min(end_dt, cursor + chunk_delta)
+        start = cursor.isoformat(timespec="seconds")
+        end = block_end.isoformat(timespec="seconds")
+        if (start, end) not in processed and (start, end) not in seen:
+            seen.add((start, end))
+            windows.append({"startDt": start, "endDt": end})
+        cursor = block_end
+    return windows
+
+
+@router.post("/{job_id}/retry-failed")
+def retry_failed_person_tracking_blocks(
+    job_id: str,
+    request: Request,
+    background: BackgroundTasks,
+) -> dict[str, Any]:
+    """Reanuda el mismo job y procesa exclusivamente sus huecos temporales."""
+    job = get_or_restore_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    with JOBS_LOCK:
+        if job.status in {"running", "cancelling"}:
+            raise HTTPException(status_code=409, detail="The job is already running.")
+        previous = dict(job.result or job.partial_result or {})
+        interrupted = bool(job.failure and job.failure.get("kind") == "runtime_restart")
+        job_dir = job.job_dir
+
+    context_path = job_dir / "person_tracking" / "retry_context.json"
+    try:
+        context = json.loads(context_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="This job predates retry checkpoints and cannot be resumed safely.",
+        ) from exc
+    if not isinstance(context, dict):
+        raise HTTPException(status_code=409, detail="The retry checkpoint is invalid.")
+
+    summary = previous.get("summary") if isinstance(previous.get("summary"), dict) else {}
+    retry_windows = _retry_windows_from_state(context, summary, interrupted=interrupted)
+    if not retry_windows:
+        raise HTTPException(status_code=409, detail="There are no failed or interrupted blocks to retry.")
+
+    resolved_user, resolved_pass = resolve_nvr_credentials(
+        nvr_id=str(context.get("nvrId") or ""),
+        nvr_name=str(context.get("nvrName") or ""),
+        vendor=str(context.get("vendor") or ""),
+        host=str(context.get("host") or ""),
+        http_port=int(context.get("httpPort") or 0),
+        sdk_port=int(context.get("sdkPort") or 0),
+        username=str(context.get("username") or ""),
+        password=None,
+    )
+    if not resolved_user or not resolved_pass:
+        raise HTTPException(
+            status_code=409,
+            detail="The NVR credentials could not be refreshed for this retry.",
+        )
+
+    try:
+        params = PersonTrackingParams(
+            vendor=str(context.get("vendor") or ""),
+            host=str(context.get("host") or ""),
+            sdk_port=int(context.get("sdkPort") or 0),
+            http_port=int(context.get("httpPort") or 0),
+            nvr_id=str(context.get("nvrId") or ""),
+            nvr_name=str(context.get("nvrName") or ""),
+            username=resolved_user,
+            password=resolved_pass,
+            camera_id=str(context.get("cameraId") or ""),
+            camera_name=str(context.get("cameraName") or ""),
+            logical_channel=int(context.get("logicalChannel") or 0),
+            start_dt=_parse_iso_dt(str(context.get("startDt") or "")),
+            end_dt=_parse_iso_dt(str(context.get("endDt") or "")),
+            retry_windows=retry_windows,
+            chunk_minutes=float(context.get("chunkMinutes") or 12.0),
+            coarse_step_seconds=float(context.get("coarseStepSeconds") or 2.0),
+            refine_step_seconds=float(context.get("refineStepSeconds") or 0.4),
+            match_threshold=float(context.get("matchThreshold") or 0.55),
+            gate_distance=float(context.get("gateDistance") or 34.0),
+            max_segments=int(context.get("maxSegments") or 24),
+            evidence_clip_seconds=float(context.get("evidenceClipSeconds") or 6.0),
+            keep_chunk_clips=bool(context.get("keepChunkClips", False)),
+            case_name=str(context.get("caseName") or "person-tracking"),
+            property_id=str(context.get("propertyId") or ""),
+            property_name=str(context.get("propertyName") or ""),
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=f"The retry checkpoint is incomplete: {exc}") from exc
+
+    reference_path = Path(str(context.get("referenceImagePath") or ""))
+    roi = context.get("roi") if isinstance(context.get("roi"), dict) else None
+    if not reference_path.exists():
+        reference_path = job_dir / "person_tracking" / "reference" / "reference_person.jpg"
+        roi = None
+    if not reference_path.exists():
+        raise HTTPException(status_code=409, detail="The person reference image is no longer available.")
+
+    inherited_positives = [
+        str(path) for path in (context.get("inheritedPositives") or []) if Path(str(path)).exists()
+    ]
+    inherited_negatives = [
+        str(path) for path in (context.get("inheritedNegatives") or []) if Path(str(path)).exists()
+    ]
+    case_root_job_id = str(context.get("caseRootJobId") or "")
+    case_dir = job_dir if not case_root_job_id else job_dir.parent / case_root_job_id
+    case_state = load_case(case_dir)
+    if case_state is not None:
+        inherited_positives = [path for path in case_state.positives if Path(path).exists()]
+        inherited_negatives = [path for path in case_state.negatives if Path(path).exists()]
+
+    with JOBS_LOCK:
+        if job.status in {"running", "cancelling"}:
+            raise HTTPException(status_code=409, detail="The job is already running.")
+        job.status = "running"
+        job.stage = "retry_prepare"
+        job.detail = f"Retrying {len(retry_windows)} failed or interrupted block(s)..."
+        job.progress = 0.02
+        job.error = ""
+        job.failure = None
+        job.cancel_requested = False
+        job.base_url = resolve_public_api_base(request)
+        job.result = previous
+        job.partial_result = previous
+        job.updated_at = now_iso()
+        persist_job_state(job)
+
+    background.add_task(
+        run_person_tracking_job,
+        job_id=job_id,
+        params=params,
+        reference_image_path=reference_path,
+        roi=roi,
+        case_root_job_id=case_root_job_id,
+        inherited_positives=inherited_positives or None,
+        inherited_negatives=inherited_negatives or None,
+        resume_existing=True,
+    )
+    return {
+        "jobId": job_id,
+        "status": "running",
+        "retriedBlocks": len(retry_windows),
+        "mode": "person_tracking",
+    }
+
+
 @router.post("/{job_id}/confirm")
 def confirm_person_segment(job_id: str, payload: ConfirmSegmentRequest) -> dict[str, Any]:
     """El investigador marca un candidato: es el, o no es el.
@@ -357,6 +549,7 @@ def suggest_next_camera_window(
     job_id: str,
     direction: str = "after",
     windowMinutes: float = 10.0,
+    handoffBufferMinutes: float = 4.0,
 ) -> dict[str, Any]:
     """Ventana de tiempo propuesta para la siguiente camara.
 
@@ -367,6 +560,7 @@ def suggest_next_camera_window(
             job_id=job_id,
             direction=str(direction or "after"),
             window_minutes=_clamp(windowMinutes, default=10.0, minimum=1.0, maximum=180.0),
+            handoff_buffer_minutes=_clamp(handoffBufferMinutes, default=4.0, minimum=0.0, maximum=30.0),
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -399,6 +593,7 @@ async def start_next_camera(
             job_id=job_id,
             direction=str(payload.direction or "after"),
             window_minutes=_clamp(payload.windowMinutes, default=10.0, minimum=1.0, maximum=180.0),
+            handoff_buffer_minutes=_clamp(payload.handoffBufferMinutes, default=4.0, minimum=0.0, maximum=30.0),
         )
     except LookupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -409,6 +604,26 @@ async def start_next_camera(
             status_code=400,
             detail="No encontre la imagen de referencia del caso. Vuelve a lanzar la busqueda inicial.",
         )
+
+    # La referencia principal ya se usa como imagen de entrada del job nuevo.
+    # No debe entrar una segunda vez como positivo heredado: desperdicia una
+    # vista de la galería y escondía las fotos iniciales extra en el contador.
+    try:
+        reference_key = reference_path.resolve()
+    except OSError:
+        reference_key = reference_path
+    inherited_positives: list[str] = []
+    for raw_path in window.get("positives") or []:
+        candidate = Path(str(raw_path))
+        try:
+            candidate_key = candidate.resolve()
+        except OSError:
+            candidate_key = candidate
+        if candidate_key == reference_key:
+            continue
+        normalized = str(candidate)
+        if normalized and normalized not in inherited_positives:
+            inherited_positives.append(normalized)
 
     # Ventana: la propuesta, salvo que el investigador la haya ajustado.
     start_dt = window["startDtObj"]
@@ -485,6 +700,9 @@ async def start_next_camera(
         match_threshold=float(window.get("matchThreshold", 0.55)),
         gate_distance=float(window.get("gateDistance", 34.0)),
         max_segments=int(_clamp(payload.maxSegments, default=24, minimum=4, maximum=100)),
+        # Conservar los clips de los saltos de cámara, incluso si no aparece
+        # ningún candidato, para poder diagnosticar lo que entregó el NVR.
+        keep_chunk_clips=True,
         case_name="person-tracking-leg",
         property_id=str(payload.propertyId or "").strip(),
         property_name=str(payload.propertyName or "").strip(),
@@ -505,6 +723,16 @@ async def start_next_camera(
         JOBS[new_job_id] = job
         persist_job_state(job)
 
+    persist_person_tracking_retry_context(
+        new_job_dir,
+        params,
+        reference_image_path=reference_path,
+        roi=None,
+        case_root_job_id=str(window.get("caseId") or job_id),
+        inherited_positives=inherited_positives,
+        inherited_negatives=list(window.get("negatives") or []),
+    )
+
     background.add_task(
         run_person_tracking_job,
         job_id=new_job_id,
@@ -512,7 +740,7 @@ async def start_next_camera(
         reference_image_path=reference_path,
         roi=None,  # la referencia del caso ya viene recortada
         case_root_job_id=str(window.get("caseId") or job_id),
-        inherited_positives=list(window.get("positives") or []),
+        inherited_positives=inherited_positives,
         inherited_negatives=list(window.get("negatives") or []),
     )
 
@@ -524,11 +752,14 @@ async def start_next_camera(
         "cameraId": params.camera_id,
         "cameraName": params.camera_name,
         "direction": window.get("direction"),
+        "windowMinutes": window.get("windowMinutes"),
+        "handoffBufferMinutes": window.get("handoffBufferMinutes"),
         "anchorDt": window.get("anchorDt"),
         "anchorCameraName": window.get("anchorCameraName"),
         "startDt": start_dt.isoformat(timespec="seconds"),
         "endDt": end_dt.isoformat(timespec="seconds"),
-        "inheritedPositives": len(window.get("positives") or []),
+        "inheritedPositives": len(inherited_positives),
+        "referenceCount": 1 + len(inherited_positives),
     }
 
 

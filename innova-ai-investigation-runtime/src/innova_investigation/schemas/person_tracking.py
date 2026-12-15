@@ -30,6 +30,9 @@ class PersonTrackingParams(BaseModel):
 
     start_dt: Any
     end_dt: Any
+    # Vacío = rango continuo normal. En un reintento contiene exactamente los
+    # bloques que fallaron o quedaron pendientes durante un reinicio.
+    retry_windows: list[dict[str, Any]] = Field(default_factory=list)
 
     # Ventana de descarga por bloque. El mismo patron que usa
     # roi-interaction-search: pedirle al NVR horas de golpe falla o tarda
@@ -112,6 +115,9 @@ class NextCameraRequest(BaseModel):
     # "after" = a donde fue | "before" = de donde venia | "around" = ambos lados
     direction: str = "after"
     windowMinutes: float = 10.0
+    # Margen adicional al otro lado del avistamiento. Compensa el desfase
+    # entre relojes de NVR/camaras y el tiempo real de transito entre vistas.
+    handoffBufferMinutes: float = 4.0
 
     # Si vienen, mandan sobre la ventana propuesta.
     startDt: str = ""
